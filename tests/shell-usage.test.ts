@@ -4,9 +4,11 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import {
 	accountIdFromToken,
 	formatReset,
+	NAN_CREDITS_NOTE,
 	NAN_QUOTA_NOTE,
 	parseAnthropicHeaders,
 	parseCodexHeaders,
+	parseNanCredits,
 	parseNanQuota,
 	parseProviderUsage,
 	parseUsageHeaders,
@@ -464,6 +466,101 @@ test("a single metered allowance still takes the family name", () => {
 	assert.equal(renderUsageBar(usage, plainTheme, "glm5.3-flash"), "glm5.3-flash ▰▰▱▱▱▱▱▱ 20%");
 	assert.match(renderUsageBar(usage, plainTheme, "glm5.4") ?? "", /^glm total ▰▰▱▱▱▱▱▱ 20%$/);
 	assert.equal(renderUsageBar(usage, plainTheme, "gemma4"), undefined);
+});
+
+// The documented usage payload after the move to credits. The account balance
+// is the bar; the model rows are each model's share of the period, because
+// `limit_credits` is null and there is no per-model cap to divide by.
+const NAN_CREDITS = {
+	credits: {
+		period_start: "2026-11-12T19:34:04Z",
+		period_end: "2026-12-12T19:34:04Z",
+		allowance: 14_000,
+		used: 4_192.1,
+		remaining: 9_807.9,
+		pack_credits: 0,
+		pack_expires_at: null,
+		frozen: false,
+		model_limits: [
+			{ model: "deepseek-v4-flash", used_credits: 603.7, limit_credits: null, limit_reached: false },
+			{ model: "glm5.3-flash", used_credits: 933.5, limit_credits: null, limit_reached: false },
+			{ model: "mimo-v2.6-flash", used_credits: 0, limit_credits: null, limit_reached: false },
+			{ model: "deepseek-v4-pro", used_credits: 2_647.2, limit_credits: null, limit_reached: false },
+			{ model: "glm5.3", used_credits: 7.8, limit_credits: null, limit_reached: false },
+		],
+	},
+};
+
+test("parseNanCredits puts the account balance first and the models as shares", () => {
+	const usage = parseNanCredits(NAN_CREDITS, NOW);
+	assert.ok(usage);
+	assert.equal(usage.provider, "nan");
+	assert.equal(usage.plan, undefined);
+	assert.equal(usage.fetchedAt, NOW);
+	const [account, ...models] = usage.limits;
+	assert.equal(account.name, "credits");
+	assert.equal(account.scope, "provider");
+	assert.equal(account.limitReached, false);
+	assert.ok(Math.abs(account.windows[0].usedPercent - 4_192.1 / 14_000 * 100) < 1e-9);
+	assert.equal(account.windows[0].used, 4_192.1);
+	assert.equal(account.windows[0].budget, 14_000);
+	assert.equal(account.windows[0].resetAt, Date.parse("2026-12-12T19:34:04Z"));
+	assert.deepEqual(models.map((limit) => limit.name), ["deepseek-v4-pro", "glm5.3-flash", "deepseek-v4-flash", "glm5.3"]);
+	assert.ok(Math.abs(models[0].windows[0].usedPercent - 2_647.2 / 4_192.2 * 100) < 1e-9);
+	assert.equal(models[0].windows[0].resetAt, null, "the account row owns the reset");
+	assert.equal(models[0].windows[0].used, undefined, "no per-model cap exists to draw");
+	assert.equal(models[0].windows[0].budget, undefined);
+});
+
+test("parseNanCredits falls back to totals.by_model and skips models without credits", () => {
+	const usage = parseNanCredits({
+		credits: { ...NAN_CREDITS.credits, model_limits: undefined },
+		totals: { by_model: [
+			{ model: "deepseek-v4-pro", credits: 3 },
+			{ model: "glm5.3", credits: 1 },
+			{ model: "glm5.3-flash", credits: 0 },
+			{ model: "retired-glm5.2", credits: 9 },
+		] },
+	}, NOW);
+	assert.ok(usage);
+	assert.deepEqual(usage.limits.map((limit) => limit.name), ["credits", "deepseek-v4-pro", "glm5.3"]);
+	assert.ok(Math.abs(usage.limits[1].windows[0].usedPercent - 75) < 1e-9);
+});
+
+test("parseNanCredits marks frozen accounts and degrades without a usable balance", () => {
+	const frozen = parseNanCredits({ credits: { ...NAN_CREDITS.credits, frozen: true, remaining: 0 } }, NOW);
+	assert.ok(frozen);
+	assert.equal(frozen.limits[0].limitReached, true);
+
+	for (const payload of [
+		undefined,
+		null,
+		{},
+		{ credits: null },
+		{ credits: { allowance: 0, used: 0, remaining: 0 } },
+		{ credits: { allowance: 10, used: "1", remaining: 9 } },
+		{ credits: { allowance: 10, used: 1, remaining: -1 } },
+	]) assert.equal(parseNanCredits(payload, NOW), undefined);
+});
+
+test("the NaN bar stays on the account balance whichever model is active", () => {
+	const usage = parseNanCredits(NAN_CREDITS, NOW);
+	assert.ok(usage);
+	assert.match(renderUsageBar(usage, plainTheme, "deepseek-v4-pro") ?? "", /^credits [▰▱]{8} 30%$/);
+	assert.match(renderUsageBar(usage, plainTheme) ?? "", /^credits [▰▱]{8} 30%$/);
+});
+
+test("the NaN panel labels credit rows as shares and the legacy rows as quota", () => {
+	const credits = parseNanCredits(NAN_CREDITS, NOW);
+	assert.ok(credits);
+	const lines = renderUsagePanel([credits], plainTheme, 100, NOW, { provider: "nan" });
+	assert.ok(lines.some((line) => line.includes(NAN_CREDITS_NOTE)));
+	assert.ok(lines.some((line) => line.includes("deepseek-v4-pro")));
+	assert.equal(lines.some((line) => line.includes(NAN_QUOTA_NOTE)), false);
+
+	const legacy = parseNanQuota(NAN_QUOTA, NOW);
+	const legacyLines = renderUsagePanel([legacy], plainTheme, 100, NOW, { provider: "nan" });
+	assert.ok(legacyLines.some((line) => line.includes(NAN_QUOTA_NOTE)));
 });
 
 // The live quota payload, as NaN's dashboard backend returns it after the move

@@ -81,6 +81,27 @@ interface RawNanQuota {
 	periodEnd?: unknown;
 }
 
+interface RawNanCreditModel {
+	model?: unknown;
+	used_credits?: unknown;
+	credits?: unknown;
+}
+
+interface RawNanCredits {
+	period_start?: unknown;
+	period_end?: unknown;
+	allowance?: unknown;
+	used?: unknown;
+	remaining?: unknown;
+	frozen?: unknown;
+	model_limits?: unknown;
+}
+
+interface RawNanUsage {
+	credits?: unknown;
+	totals?: unknown;
+}
+
 export const CODEX_PROVIDER = "openai-codex";
 export const ANTHROPIC_PROVIDER = "anthropic";
 export const NAN_PROVIDER = "nan";
@@ -94,6 +115,10 @@ export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 // The NaN Cloud dashboard backend; not part of NaN's published OpenAPI, so the
 // fetch that uses it is fixed-origin, redirect-refusing, and schema-validated.
 export const NAN_QUOTA_URL = "https://cloud-api.nan.builders/api/usage/quota";
+// The documented usage API. Its `credits` block is the balance NaN bills
+// against; `credits.model_limits[]` (an undocumented extension of the same
+// response) carries the per-model credits for the billing period.
+export const NAN_USAGE_URL = "https://api.nan.builders/v1/usage?limit=1";
 // The model's own allowance for the billing period carries no label: the model
 // id names it in the bar, and the reset text says what the window is in the
 // panel. Only a sub-window on top of it (a rolling `4h`) needs a name.
@@ -133,9 +158,11 @@ const ACTIVE_MARK = "✿";
 // and answered nothing. Generic on purpose: it names no endpoint, key, or
 // account detail, exactly like the other notes here.
 export const USAGE_FETCH_FAILED_NOTE = "fetch failed · r to retry";
-// NaN bills from a shared credit pool its API keys cannot read; the quota
-// endpoint only reports legacy per-model token caps, so the panel says so.
+// The legacy token branch, used only when the account reports `credits: null`.
 export const NAN_QUOTA_NOTE = "per-model token quota · not your credit balance";
+// Credit-billed accounts: the bar is the account balance, and each model row is
+// that model's share of the period's credits, because no per-model cap exists.
+export const NAN_CREDITS_NOTE = "account credits · model rows are share of period";
 
 export interface ActiveProvider {
 	provider: string;
@@ -413,6 +440,67 @@ export function parseNanQuota(payload: unknown, now: number): ProviderUsage {
 	return { provider: NAN_PROVIDER, plan: undefined, limits, fetchedAt: now };
 }
 
+// Credit billing replaced the per-model token allowances on 2026-11-09/10.
+// One request returns the account balance plus the per-model credits, so the
+// bar shows what NaN actually bills and the panel keeps a per-model breakdown.
+// `limit_credits` is null for every model on these plans: there is no per-model
+// cap, and a model row therefore carries its share of the period's credits.
+export function parseNanCredits(payload: unknown, now: number): ProviderUsage | undefined {
+	const raw = (payload ?? {}) as RawNanUsage;
+	const credits = raw.credits;
+	if (!credits || typeof credits !== "object" || Array.isArray(credits)) return undefined;
+	const record = credits as RawNanCredits;
+	const allowance = quotaNumber(record.allowance, true);
+	const used = quotaNumber(record.used, false);
+	const remaining = quotaNumber(record.remaining, false);
+	if (allowance === undefined || used === undefined || remaining === undefined) return undefined;
+	const resetAt = quotaTimestamp(record.period_end);
+	let models = nanCreditModels(record.model_limits);
+	if (models.length === 0) models = nanCreditModels(totalsByModel(raw.totals));
+	const limits: UsageLimit[] = [
+		{
+			name: "credits",
+			scope: "provider",
+			limitReached: remaining <= 0 || record.frozen === true,
+			windows: [{ label: NAN_PERIOD_LABEL, usedPercent: used / allowance * 100, windowSeconds: resetAt === null ? 0 : Math.max(0, Math.round((resetAt - now) / 1000)), used, budget: allowance, resetAt }],
+		},
+		...models,
+	];
+	return { provider: NAN_PROVIDER, plan: undefined, limits, fetchedAt: now };
+}
+
+function totalsByModel(totals: unknown): unknown {
+	if (!totals || typeof totals !== "object" || Array.isArray(totals)) return undefined;
+	return (totals as { by_model?: unknown }).by_model;
+}
+
+// `model_limits` entries carry `used_credits`; `totals.by_model` entries carry
+// `credits`. Both are a credit amount for the billing period, so the fallback
+// keeps the same rows when the undocumented extension is absent. A model with
+// no credits consumed is skipped: it would draw an empty row with no meaning.
+function nanCreditModels(source: unknown): UsageLimit[] {
+	const entries = Array.isArray(source) ? source : [];
+	const rows: Array<{ model: string; credits: number }> = [];
+	const seen = new Set<string>();
+	for (const entry of entries) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const record = entry as RawNanCreditModel;
+		if (typeof record.model !== "string" || !NAN_CHAT_MODEL_IDS.has(record.model) || seen.has(record.model)) continue;
+		const credits = quotaNumber(record.used_credits, false) ?? quotaNumber(record.credits, false);
+		if (credits === undefined || credits <= 0) continue;
+		seen.add(record.model);
+		rows.push({ model: record.model, credits });
+	}
+	const total = rows.reduce((sum, row) => sum + row.credits, 0);
+	if (total <= 0) return [];
+	rows.sort((left, right) => right.credits - left.credits);
+	return rows.map((row) => ({
+		name: row.model,
+		limitReached: false,
+		windows: [{ label: NAN_PERIOD_LABEL, usedPercent: row.credits / total * 100, windowSeconds: 0, resetAt: null }],
+	}));
+}
+
 // Aggregation. NaN reports one allowance per metered model and the payload
 // order is the server's business, so surfaces pick by meaning, not by position.
 function rawAllowance(limit: UsageLimit): UsageWindow | undefined {
@@ -490,9 +578,16 @@ export function groupUsageLimits(limits: readonly UsageLimit[]): UsageLimit[] {
 // The bar follows the model the session is using: exact allowance, then its
 // family, then the account total, then the first limit (which is what every
 // provider without raw numbers keeps using, and what a missing model keeps).
-// NaN stops after the family: its caps are per-model token quota, and a sum of
-// them would read as an account balance it is not.
+// NaN's legacy token branch stops after the family: its caps are per-model token
+// quota, and a sum of them would read as an account balance it is not. Credit
+// billing is handled above and always picks the account balance.
 export function selectUsageLimit(usage: ProviderUsage, activeModelId?: string): UsageLimit | undefined {
+	// Credit billing has one account balance; the per-model rows are shares, so
+	// the bar stays on the balance whatever model the session uses.
+	if (usage.provider === NAN_PROVIDER) {
+		const account = usage.limits.find((limit) => limit.scope === "provider");
+		if (account) return account;
+	}
 	if (!activeModelId) return usage.limits[0];
 	const exact = usage.limits.find((limit) => limit.name === activeModelId);
 	if (exact) return exact;
@@ -620,7 +715,10 @@ export function renderUsagePanel(usages: ProviderUsage[], theme: UsageTheme, wid
 			const tail = reset.length > 0 ? ` ${theme.fg(ROLE.SEPARATOR, "·")} ${theme.fg(ROLE.RESET, reset)}` : "";
 			lines.push(`  ${theme.fg(ROLE.LABEL, row.name.padEnd(nameWidth))} ${paintMeter(row.window.usedPercent, PANEL_METER_CELLS, theme, paint)} ${theme.fg(ROLE.PERCENT, percent)}${tail}`);
 		}
-		if (usage.provider === NAN_PROVIDER) lines.push(`  ${theme.fg(ROLE.RESET, NAN_QUOTA_NOTE)}`);
+		if (usage.provider === NAN_PROVIDER) {
+			const creditPlan = usage.limits.some((limit) => limit.scope === "provider");
+			lines.push(`  ${theme.fg(ROLE.RESET, creditPlan ? NAN_CREDITS_NOTE : NAN_QUOTA_NOTE)}`);
+		}
 		// A failure after a good snapshot never hides either fact: the last good
 		// snapshot stays on its rows and the failed refresh says so beside it.
 		if (scope?.failed.has(row.provider)) lines.push(`  ${theme.fg(ROLE.RESET, USAGE_FETCH_FAILED_NOTE)}`);
