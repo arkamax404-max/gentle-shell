@@ -135,7 +135,7 @@ import {
 	type DoubleEscCancelPolicy,
 	type DoubleEscCancelResolution,
 } from "../lib/double-esc-cancel-policy.ts";
-import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
+import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, NAN_USAGE_URL, parseCodexUsage, parseNanCredits, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
 import {
 	DESKTOP_USAGE_SERVICE_CHANNEL,
 	DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -2003,20 +2003,33 @@ export async function fetchCodexUsage(token: string | undefined, fetchFn: typeof
 	}
 }
 
-// The NaN Cloud quota endpoint is the one the official dashboard reads with the
-// same API key pi already holds. The key travels in the header only: the request
-// refuses redirects so it cannot be replayed to another origin, asks for no
-// stored copy, and nothing here logs, renders, or persists it.
+// NaN's documented usage API reports the credit balance the account is billed
+// against, plus the per-model credits for the period. `credits: null` means the
+// account is not billed in credits (the Gentle plan), so only then does the
+// legacy per-model quota endpoint answer. The key travels in the header only:
+// both requests refuse redirects so it cannot be replayed to another origin,
+// ask for no stored copy, and nothing here logs, renders, or persists it.
 export async function fetchNanUsage(apiKey: string | undefined, fetchFn: typeof fetch, now: number): Promise<ProviderUsage | undefined> {
 	if (!apiKey) return undefined;
+	const init: RequestInit = {
+		redirect: "error",
+		cache: "no-store",
+		headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json", "User-Agent": "gentle-pi" },
+	};
 	try {
-		const response = await fetchFn(NAN_QUOTA_URL, {
-			redirect: "error",
-			cache: "no-store",
-			headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json", "User-Agent": "gentle-pi" },
-		});
+		const response = await fetchFn(NAN_USAGE_URL, init);
 		if (!response.ok) return undefined;
-		const parsed = parseNanQuota(await response.json(), now);
+		const payload = await response.json();
+		const credits = (payload as { credits?: unknown } | null)?.credits;
+		if (credits && typeof credits === "object") {
+			// A malformed credit block is no data, never a reason to fall back to the
+			// retired token caps and present them as the account balance.
+			const parsed = parseNanCredits(payload, now);
+			return parsed && parsed.limits.length > 0 ? parsed : undefined;
+		}
+		const quota = await fetchFn(NAN_QUOTA_URL, init);
+		if (!quota.ok) return undefined;
+		const parsed = parseNanQuota(await quota.json(), now);
 		return parsed.limits.length > 0 ? parsed : undefined;
 	} catch {
 		return undefined;

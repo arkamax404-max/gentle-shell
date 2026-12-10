@@ -8,7 +8,7 @@ import test, { after, afterEach, type TestContext } from "node:test";
 import { initTheme, type ExtensionAPI, type ExtensionContext, type SlashCommandInfo, type SourceInfo } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, matchesKey, stripTerminalSequences as stripAnsi, TuiAltScreen, TuiMainScreen, VStack, visibleWidth, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createFooterStatusMemo, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
-import { CODEX_USAGE_URL, NAN_QUOTA_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
+import { CODEX_USAGE_URL, NAN_QUOTA_URL, NAN_USAGE_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
 import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
@@ -5994,7 +5994,7 @@ test("fetchCodexUsage sends the token and account id and parses the payload", as
 	assert.equal(await fetchCodexUsage(undefined, plain.fetchFn, 0), undefined);
 });
 
-const NAN_QUOTA_PAYLOAD = {
+const NAN_LEGACY_QUOTA_PAYLOAD = {
 	periodEnd: "2026-10-01T00:00:00.000Z",
 	models: [
 		{
@@ -6010,28 +6010,79 @@ const NAN_QUOTA_PAYLOAD = {
 	],
 };
 
-test("fetchNanUsage sends the key to the fixed quota origin and never follows a redirect", async () => {
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+const NAN_CREDITS_PAYLOAD = {
+	credits: {
+		period_start: "2026-11-12T19:34:04Z",
+		period_end: "2026-12-12T19:34:04Z",
+		allowance: 14_000,
+		used: 4_192.1,
+		remaining: 9_807.9,
+		pack_credits: 0,
+		pack_expires_at: null,
+		frozen: false,
+		model_limits: [
+			{ model: "deepseek-v4-pro", used_credits: 2_647.2, limit_credits: null, limit_reached: false },
+			{ model: "glm5.3-flash", used_credits: 933.5, limit_credits: null, limit_reached: false },
+			{ model: "deepseek-v4-flash", used_credits: 603.7, limit_credits: null, limit_reached: false },
+			{ model: "glm5.3", used_credits: 7.8, limit_credits: null, limit_reached: false },
+			{ model: "mimo-v2.6-flash", used_credits: 0, limit_credits: null, limit_reached: false },
+		],
+	},
+};
+
+test("fetchNanUsage sends the key to the fixed usage origin and never follows a redirect", async () => {
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	const usage = await fetchNanUsage("sk-nan-secret", fetchFn, 1_788_600_000_000);
 	assert.equal(usage?.provider, "nan");
-	assert.equal(usage?.limits[0].name, "glm5.3");
+	assert.equal(usage?.limits[0].name, "credits");
+	assert.equal(usage?.limits[0].scope, "provider");
 	assert.equal(calls.length, 1);
-	assert.equal(calls[0].url, "https://cloud-api.nan.builders/api/usage/quota");
+	assert.equal(calls[0].url, NAN_USAGE_URL);
 	assert.equal(calls[0].headers.Authorization, "Bearer sk-nan-secret");
 	assert.equal(calls[0].init.redirect, "error", "a redirect would forward the bearer to another origin");
 	assert.equal(calls[0].init.cache, "no-store");
 	assert.equal(JSON.stringify(usage).includes("sk-nan-secret"), false);
 });
 
+test("fetchNanUsage reads the legacy quota only when the account is not billed in credits", async () => {
+	const calls: string[] = [];
+	const fetchFn = (async (url: string | URL) => {
+		const href = String(url);
+		calls.push(href);
+		return { ok: true, json: async () => (href === NAN_USAGE_URL ? { credits: null } : NAN_LEGACY_QUOTA_PAYLOAD) } as Response;
+	}) as typeof fetch;
+	const usage = await fetchNanUsage("sk-nan-secret", fetchFn, 1_788_600_000_000);
+	assert.deepEqual(calls, [NAN_USAGE_URL, NAN_QUOTA_URL], "the legacy endpoint is the fallback, never the first read");
+	assert.equal(usage?.limits[0].name, "glm5.3");
+});
+
+test("fetchNanUsage never falls back to the legacy quota for a malformed credit block", async () => {
+	const calls: string[] = [];
+	const fetchFn = (async (url: string | URL) => {
+		calls.push(String(url));
+		return { ok: true, json: async () => ({ credits: { allowance: 0, used: 0, remaining: 0 } }) } as Response;
+	}) as typeof fetch;
+	assert.equal(await fetchNanUsage("sk-nan-secret", fetchFn, 0), undefined);
+	assert.deepEqual(calls, [NAN_USAGE_URL], "a broken balance is no data, not a reason to show retired token caps");
+});
+
 test("fetchNanUsage degrades to no snapshot without ever throwing", async () => {
-	const noKey = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const noKey = fakeFetch(NAN_CREDITS_PAYLOAD);
 	assert.equal(await fetchNanUsage(undefined, noKey.fetchFn, 0), undefined);
 	assert.equal(await fetchNanUsage("", noKey.fetchFn, 0), undefined);
 	assert.equal(noKey.calls.length, 0, "no key, no request");
 
-	assert.equal(await fetchNanUsage("sk-nan-secret", fakeFetch(NAN_QUOTA_PAYLOAD, false).fetchFn, 0), undefined, "a non-OK response is not a snapshot");
-	assert.equal(await fetchNanUsage("sk-nan-secret", fakeFetch({ models: [] }).fetchFn, 0), undefined, "an empty quota is not a snapshot");
-	assert.equal(await fetchNanUsage("sk-nan-secret", fakeFetch({ models: [{ model: "glm5.3", cap: 0, tokensUsed: 0 }] }).fetchFn, 0), undefined);
+	assert.equal(await fetchNanUsage("sk-nan-secret", fakeFetch(NAN_CREDITS_PAYLOAD, false).fetchFn, 0), undefined, "a non-OK response is not a snapshot");
+	const emptyQuota = (async (url: string | URL) => ({
+		ok: true,
+		json: async () => (String(url) === NAN_USAGE_URL ? { credits: null } : { models: [] }),
+	})) as typeof fetch;
+	assert.equal(await fetchNanUsage("sk-nan-secret", emptyQuota, 0), undefined, "an empty legacy quota is not a snapshot");
+	const zeroCap = (async (url: string | URL) => ({
+		ok: true,
+		json: async () => (String(url) === NAN_USAGE_URL ? { credits: null } : { models: [{ model: "glm5.3", cap: 0, tokensUsed: 0 }] }),
+	})) as typeof fetch;
+	assert.equal(await fetchNanUsage("sk-nan-secret", zeroCap, 0), undefined);
 	const refused = (async () => {
 		throw new TypeError("redirect mode is not supported");
 	}) as unknown as typeof fetch;
@@ -6040,17 +6091,16 @@ test("fetchNanUsage degrades to no snapshot without ever throwing", async () => 
 
 test("gentleShell fetches NaN quota on session start and shows it in the bar", async () => {
 	const { pi, handlers } = fakePi();
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: "sk-nan-secret" });
 	Object.assign((ctx as unknown as { model: object }).model, { provider: "nan", id: "glm5.3" });
 	await fire(handlers, "session_start", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(calls.length, 1);
-	assert.equal(calls[0].url, "https://cloud-api.nan.builders/api/usage/quota");
-	// The session model's own quota names the meter; NaN never shows an account
-	// total, which would read as a credit balance it is not.
-	assert.match(renderFooter(ui), /\$0\.000 sub ⟡ glm5\.3 ▰+▱+ 27%/);
+	assert.equal(calls[0].url, NAN_USAGE_URL);
+	// The account balance names the meter; the model's own row is only a share.
+	assert.match(renderFooter(ui), /\$0\.000 sub ⟡ credits ▰+▱+ 30%/);
 	assert.doesNotMatch(renderFooter(ui), /nan total/);
 
 	await fire(handlers, "agent_end", ctx);
@@ -6065,7 +6115,7 @@ test("a failed NaN refresh keeps the last valid snapshot", async () => {
 	const fetchFn = (async (url: string | URL) => {
 		calls.push(String(url));
 		if (fail) throw new TypeError("network down");
-		return { ok: true, json: async () => NAN_QUOTA_PAYLOAD } as Response;
+		return { ok: true, json: async () => NAN_CREDITS_PAYLOAD } as Response;
 	}) as typeof fetch;
 	let now = 1_788_600_000_000;
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => now });
@@ -6073,14 +6123,14 @@ test("a failed NaN refresh keeps the last valid snapshot", async () => {
 	Object.assign((ctx as unknown as { model: object }).model, { provider: "nan", id: "glm5.3" });
 	await fire(handlers, "session_start", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/);
+	assert.match(renderFooter(ui), /credits ▰+▱+/);
 
 	fail = true;
 	now += 6 * 60_000;
 	await fire(handlers, "agent_end", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(calls.length, 2, "the refresh window elapsed, so the retry was attempted");
-	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/, "a failed refresh cannot erase the last valid snapshot");
+	assert.match(renderFooter(ui), /credits ▰+▱+/, "a failed refresh cannot erase the last valid snapshot");
 });
 
 test("gentleShell fetches Codex usage on session start and shows it in the bar", async () => {
@@ -6100,7 +6150,7 @@ test("gentleShell fetches Codex usage on session start and shows it in the bar",
 
 test("a provider switch refreshes the new provider inside the same window", async () => {
 	const { pi, handlers } = fakePi();
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
@@ -6113,7 +6163,7 @@ test("a provider switch refreshes the new provider inside the same window", asyn
 	await fire(handlers, "agent_end", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(calls.length, 2, "a provider switch is a reason to fetch, not to wait");
-	assert.equal(calls[1].url, "https://cloud-api.nan.builders/api/usage/quota");
+	assert.equal(calls[1].url, NAN_USAGE_URL);
 });
 
 // A generic hook: any extension can register a usage source for its own
@@ -6272,13 +6322,13 @@ test("a registered source's rejecting fetch never crashes the shell or poisons t
 
 test("a registered source resolving usage for another provider is rejected without overwriting that provider's snapshot", async () => {
 	const { pi, handlers } = fakePi();
-	const { fetchFn } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: "sk-nan-secret" });
 	Object.assign((ctx as unknown as { model: object }).model, { provider: "nan", id: "glm5.3" });
 	await fire(handlers, "session_start", ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/, "the real nan snapshot recorded first");
+	assert.match(renderFooter(ui), /credits ▰+▱+/, "the real nan snapshot recorded first");
 
 	(ctx as unknown as { model: { provider: string } }).model.provider = "acme-cloud";
 	pi.events.emit(USAGE_SOURCE_EVENT, {
@@ -6290,7 +6340,7 @@ test("a registered source resolving usage for another provider is rejected witho
 	assert.doesNotMatch(renderFooter(ui), /acme-cloud/, "a resolution naming another provider must not surface as the active one");
 
 	(ctx as unknown as { model: { provider: string } }).model.provider = "nan";
-	assert.match(renderFooter(ui), /glm5\.3 ▰+▱+/, "the real nan snapshot must survive a mismatched acme-cloud resolution untouched");
+	assert.match(renderFooter(ui), /credits ▰+▱+/, "the real nan snapshot must survive a mismatched acme-cloud resolution untouched");
 });
 
 test("gentleShell leaves a generic failure note when a registered source resolves a malformed usage", async () => {
@@ -6785,12 +6835,12 @@ test("gentleShell refreshes the active profile's subagent providers alongside th
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	writeProfilesStore(home, { team: { reviewer: { model: "nan/glm5.3" } } }, "team");
 	const { pi, handlers } = fakePi();
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
 	await settle();
-	assert.ok(calls.some((call) => call.url === NAN_QUOTA_URL), "the profile's nan route is fetched");
+	assert.ok(calls.some((call) => call.url === NAN_USAGE_URL), "the profile's nan route is fetched");
 	assert.ok(calls.some((call) => call.url === CODEX_USAGE_URL), "the session provider is still fetched");
 
 	await fire(handlers, "agent_end", ctx);
@@ -6812,12 +6862,12 @@ test("a pinned profile's subagent providers are the refreshed ones, not the glob
 		pinned: { reviewer: { model: "nan/glm5.3" } },
 	}, "team");
 	const { pi, handlers } = fakePi();
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000, resolveWorktree: () => ({ root: "/repo", commonDir }) });
 	const { ctx } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
 	await settle();
-	assert.ok(calls.some((call) => call.url === NAN_QUOTA_URL), "the pin decides the routing, so the pinned profile's nan route is fetched");
+	assert.ok(calls.some((call) => call.url === NAN_USAGE_URL), "the pin decides the routing, so the pinned profile's nan route is fetched");
 });
 
 test("a bare routing model id resolves through the model registry only when exactly one provider carries it", async (t) => {
@@ -6825,22 +6875,22 @@ test("a bare routing model id resolves through the model registry only when exac
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	writeProfilesStore(home, { team: { reviewer: { model: "glm5.3" } } }, "team");
 	const { pi, handlers } = fakePi();
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx } = fakeContext({ token: JWT });
 	(ctx as unknown as { modelRegistry: { getAll(): Array<{ id: string; provider: string }> } }).modelRegistry.getAll = () => [{ id: "gpt-5.5", provider: "openai-codex" }, { id: "glm5.3", provider: "nan" }];
 	await fire(handlers, "session_start", ctx);
 	await settle();
-	assert.ok(calls.some((call) => call.url === NAN_QUOTA_URL), "a bare id one provider carries is targeted");
+	assert.ok(calls.some((call) => call.url === NAN_USAGE_URL), "a bare id one provider carries is targeted");
 
 	const ambiguous = fakePi();
-	const ambiguousFetch = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const ambiguousFetch = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(ambiguous.pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: ambiguousFetch.fetchFn, now: () => 1_788_600_000_000 });
 	const ambiguousCtx = fakeContext({ token: JWT });
 	(ambiguousCtx.ctx as unknown as { modelRegistry: { getAll(): Array<{ id: string; provider: string }> } }).modelRegistry.getAll = () => [{ id: "glm5.3", provider: "nan" }, { id: "glm5.3", provider: "openai-codex" }];
 	await fire(ambiguous.handlers, "session_start", ambiguousCtx.ctx);
 	await settle();
-	assert.equal(ambiguousFetch.calls.some((call) => call.url === NAN_QUOTA_URL), false, "a bare id two providers carry is never guessed");
+	assert.equal(ambiguousFetch.calls.some((call) => call.url === NAN_USAGE_URL), false, "a bare id two providers carry is never guessed");
 });
 
 test("a usage source registered after session start refreshes a subagent provider of the active profile", async (t) => {
@@ -6864,7 +6914,7 @@ test("the subscriptions panel shows targeted providers with no data and a generi
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	writeProfilesStore(home, { team: { reviewer: { model: "nan/glm5.3" } } }, "team");
 	const { pi, handlers, commands } = fakePi();
-	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_QUOTA_PAYLOAD, false).fetchFn, now: () => 1_788_600_000_000 });
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_CREDITS_PAYLOAD, false).fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
 	const opened = commands.get("gentle:usage")!.handler("", ctx);
@@ -6894,7 +6944,7 @@ test("a stalled provider times out without hanging the overlay, and a late answe
 		limits: [{ name: "acme-cloud", windows: [{ label: "week", usedPercent: 40, windowSeconds: 604_800, resetAt: null }], limitReached: false }],
 		fetchedAt: 0,
 	};
-	const { fetchFn } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(
 		pi,
 		{ GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off", GENTLE_PI_SHELL_USAGE_TIMEOUT_MS: "25" },
@@ -6951,7 +7001,7 @@ test("a settled provider repaints the overlay before the stalled provider's wind
 	let releaseNan: (() => void) | undefined;
 	const nanFetch = (async () => {
 		return await new Promise<Response>((resolve) => {
-			releaseNan = () => resolve({ ok: true, json: async () => NAN_QUOTA_PAYLOAD } as Response);
+			releaseNan = () => resolve({ ok: true, json: async () => NAN_CREDITS_PAYLOAD } as Response);
 		});
 	}) as typeof fetch;
 	gentleShell(
@@ -7080,7 +7130,7 @@ test("the panel keeps a headers-only subagent provider pending instead of a fals
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	writeProfilesStore(home, { team: { reviewer: { model: "anthropic/claude-x" } } }, "team");
 	const { pi, handlers, commands } = fakePi();
-	const { fetchFn, calls } = fakeFetch(NAN_QUOTA_PAYLOAD);
+	const { fetchFn, calls } = fakeFetch(NAN_CREDITS_PAYLOAD);
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
@@ -7100,7 +7150,7 @@ test("after a profile switch the panel stops presenting the old profile's provid
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	writeProfilesStore(home, { team: { reviewer: { model: "nan/glm5.3" } }, solo: {} }, "team");
 	const { pi, handlers, commands } = fakePi();
-	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_QUOTA_PAYLOAD).fetchFn, now: () => 1_788_600_000_000 });
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_CREDITS_PAYLOAD).fetchFn, now: () => 1_788_600_000_000 });
 	const { ctx, ui } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
 	const opened = commands.get("gentle:usage")!.handler("", ctx);
@@ -7130,7 +7180,7 @@ test("an open session keeps its frozen profile in the status and Usage scope whe
 	mkdirSync(join(commonDir, "gentle-ai"), { recursive: true });
 	writeProfilesStore(home, { team: { reviewer: { model: "nan/glm5.3" } }, solo: { reviewer: { model: "openai-codex/gpt-5.5" } } }, "team");
 	const { pi, handlers, commands } = fakePi();
-	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_QUOTA_PAYLOAD).fetchFn, now: () => 1_788_600_000_000, resolveWorktree: () => ({ root: "/repo", commonDir }) });
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_CREDITS_PAYLOAD).fetchFn, now: () => 1_788_600_000_000, resolveWorktree: () => ({ root: "/repo", commonDir }) });
 	const { ctx, ui } = fakeContext({ token: JWT });
 	await fire(handlers, "session_start", ctx);
 	assert.equal(readFrozenInheritedProfile("shell-session")?.profile?.name, "team", "the session froze the global active profile at start");
@@ -7211,7 +7261,7 @@ test("a failed refresh says so beside the retained snapshot and clears on the ne
 	let now = 1_788_600_000_000;
 	const fetchFn = (async () => {
 		if (fail) throw new TypeError("network down");
-		return { ok: true, json: async () => NAN_QUOTA_PAYLOAD } as Response;
+		return { ok: true, json: async () => NAN_CREDITS_PAYLOAD } as Response;
 	}) as typeof fetch;
 	const { pi, handlers, commands } = fakePi();
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => now });
@@ -7233,7 +7283,7 @@ test("a failed refresh says so beside the retained snapshot and clears on the ne
 	await settle();
 	const afterFailure = openPanelLines(ui);
 	assert.ok(afterFailure.some((line) => /^│ nan · updated 6m ago/.test(line)), "the retained snapshot still headlines the provider, honestly stale");
-	assert.ok(afterFailure.some((line) => line.includes("glm5.3") && line.includes("27%")), "the retained snapshot's rows survive");
+	assert.ok(afterFailure.some((line) => line.includes("credits") && line.includes("30%")), "the retained snapshot's rows survive");
 	assert.ok(afterFailure.some((line) => line.includes("fetch failed · r to retry")), "the failed refresh is visible beside the retained snapshot");
 	ui.closeOverlay?.();
 	await reopened;
@@ -7338,7 +7388,7 @@ test("the panel's scope is resolved on refresh, not on every render", async (t) 
 	let resolutions = 0;
 	const { pi, handlers, commands } = fakePi();
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
-		fetch: fakeFetch(NAN_QUOTA_PAYLOAD).fetchFn,
+		fetch: fakeFetch(NAN_CREDITS_PAYLOAD).fetchFn,
 		now: () => 1_788_600_000_000,
 		resolveWorktree: (cwd: string) => {
 			resolutions += 1;
@@ -7445,7 +7495,7 @@ test("an explicit session binding routes the Usage scope ahead of the pin and th
 	bindSessionProfile("shell-session", "bound", { reviewer: { model: "nan/glm5.3" } });
 	try {
 		const { pi, commands } = fakePi();
-		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_QUOTA_PAYLOAD).fetchFn, now: () => 1_788_600_000_000, resolveWorktree: () => ({ root: "/repo", commonDir }) });
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fakeFetch(NAN_CREDITS_PAYLOAD).fetchFn, now: () => 1_788_600_000_000, resolveWorktree: () => ({ root: "/repo", commonDir }) });
 		const { ctx, ui } = fakeContext({ token: JWT });
 		const opened = commands.get("gentle:usage")!.handler("", ctx);
 		await settle();
