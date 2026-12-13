@@ -491,7 +491,7 @@ const NAN_CREDITS = {
 	},
 };
 
-test("parseNanCredits puts the account balance first and the models as shares", () => {
+test("parseNanCredits puts the account balance first and the models as plan shares", () => {
 	const usage = parseNanCredits(NAN_CREDITS, NOW);
 	assert.ok(usage);
 	assert.equal(usage.provider, "nan");
@@ -506,7 +506,7 @@ test("parseNanCredits puts the account balance first and the models as shares", 
 	assert.equal(account.windows[0].budget, 14_000);
 	assert.equal(account.windows[0].resetAt, Date.parse("2026-12-12T19:34:04Z"));
 	assert.deepEqual(models.map((limit) => limit.name), ["deepseek-v4-pro", "glm5.3-flash", "deepseek-v4-flash", "glm5.3"]);
-	assert.ok(Math.abs(models[0].windows[0].usedPercent - 2_647.2 / 4_192.2 * 100) < 1e-9);
+	assert.ok(Math.abs(models[0].windows[0].usedPercent - 2_647.2 / 14_000 * 100) < 1e-9);
 	assert.equal(models[0].windows[0].resetAt, null, "the account row owns the reset");
 	assert.equal(models[0].windows[0].used, undefined, "no per-model cap exists to draw");
 	assert.equal(models[0].windows[0].budget, undefined);
@@ -524,7 +524,27 @@ test("parseNanCredits falls back to totals.by_model and skips models without cre
 	}, NOW);
 	assert.ok(usage);
 	assert.deepEqual(usage.limits.map((limit) => limit.name), ["credits", "deepseek-v4-pro", "glm5.3"]);
-	assert.ok(Math.abs(usage.limits[1].windows[0].usedPercent - 75) < 1e-9);
+	assert.ok(Math.abs(usage.limits[1].windows[0].usedPercent - 3 / 14_000 * 100) < 1e-9);
+});
+
+test("a freshly renewed period shows small plan shares, never 100% of a tiny total", () => {
+	const usage = parseNanCredits({ credits: {
+		period_start: "2026-12-12T19:34:04Z",
+		period_end: "2027-01-12T19:34:04Z",
+		allowance: 14_000,
+		used: 2,
+		remaining: 13_998,
+		frozen: false,
+		model_limits: [
+			{ model: "deepseek-v4-flash", used_credits: 2 },
+			{ model: "glm5.3", used_credits: 0 },
+		],
+	} }, NOW);
+	assert.ok(usage);
+	assert.equal(Math.round(usage.limits[0].windows[0].usedPercent), 0);
+	assert.equal(usage.limits.length, 2, "a zero-credit model is not a row");
+	assert.ok(Math.abs(usage.limits[1].windows[0].usedPercent - 2 / 14_000 * 100) < 1e-9);
+	assert.ok(usage.limits[1].windows[0].usedPercent < 1, "2 credits are 0.014% of the plan, not 100% of the period");
 });
 
 test("parseNanCredits marks frozen accounts and degrades without a usable balance", () => {
