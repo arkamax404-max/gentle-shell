@@ -161,8 +161,8 @@ export const USAGE_FETCH_FAILED_NOTE = "fetch failed · r to retry";
 // The legacy token branch, used only when the account reports `credits: null`.
 export const NAN_QUOTA_NOTE = "per-model token quota · not your credit balance";
 // Credit-billed accounts: the bar is the account balance, and each model row is
-// that model's share of the period's credits, because no per-model cap exists.
-export const NAN_CREDITS_NOTE = "account credits · model rows are share of period";
+// that model's share of the plan, because no per-model cap exists.
+export const NAN_CREDITS_NOTE = "account credits · model rows are share of plan";
 
 export interface ActiveProvider {
 	provider: string;
@@ -444,7 +444,7 @@ export function parseNanQuota(payload: unknown, now: number): ProviderUsage {
 // One request returns the account balance plus the per-model credits, so the
 // bar shows what NaN actually bills and the panel keeps a per-model breakdown.
 // `limit_credits` is null for every model on these plans: there is no per-model
-// cap, and a model row therefore carries its share of the period's credits.
+// cap, and a model row therefore carries its share of the plan.
 export function parseNanCredits(payload: unknown, now: number): ProviderUsage | undefined {
 	const raw = (payload ?? {}) as RawNanUsage;
 	const credits = raw.credits;
@@ -455,8 +455,8 @@ export function parseNanCredits(payload: unknown, now: number): ProviderUsage | 
 	const remaining = quotaNumber(record.remaining, false);
 	if (allowance === undefined || used === undefined || remaining === undefined) return undefined;
 	const resetAt = quotaTimestamp(record.period_end);
-	let models = nanCreditModels(record.model_limits);
-	if (models.length === 0) models = nanCreditModels(totalsByModel(raw.totals));
+	let models = nanCreditModels(record.model_limits, allowance);
+	if (models.length === 0) models = nanCreditModels(totalsByModel(raw.totals), allowance);
 	const limits: UsageLimit[] = [
 		{
 			name: "credits",
@@ -478,7 +478,7 @@ function totalsByModel(totals: unknown): unknown {
 // `credits`. Both are a credit amount for the billing period, so the fallback
 // keeps the same rows when the undocumented extension is absent. A model with
 // no credits consumed is skipped: it would draw an empty row with no meaning.
-function nanCreditModels(source: unknown): UsageLimit[] {
+function nanCreditModels(source: unknown, allowance: number): UsageLimit[] {
 	const entries = Array.isArray(source) ? source : [];
 	const rows: Array<{ model: string; credits: number }> = [];
 	const seen = new Set<string>();
@@ -491,13 +491,11 @@ function nanCreditModels(source: unknown): UsageLimit[] {
 		seen.add(record.model);
 		rows.push({ model: record.model, credits });
 	}
-	const total = rows.reduce((sum, row) => sum + row.credits, 0);
-	if (total <= 0) return [];
 	rows.sort((left, right) => right.credits - left.credits);
 	return rows.map((row) => ({
 		name: row.model,
 		limitReached: false,
-		windows: [{ label: NAN_PERIOD_LABEL, usedPercent: row.credits / total * 100, windowSeconds: 0, resetAt: null }],
+		windows: [{ label: NAN_PERIOD_LABEL, usedPercent: row.credits / allowance * 100, windowSeconds: 0, resetAt: null }],
 	}));
 }
 
